@@ -30,6 +30,8 @@ STALE_DAYS = 30
 # Issues leave my assignee list once they go to QA, but a verified one still needs my release.
 QA_REPO = "NethServer/dev"
 QA_LABELS = ("testing", "verified")
+# An issue in testing on this board with nobody assigned waits for a tester.
+QA_PROJECT = ("NethServer", 8)
 WEEKS = 12
 
 FRAGMENTS = """
@@ -100,6 +102,21 @@ query {
   mentioned: search(type: ISSUE, first: 50, query: "is:open is:issue mentions:@me archived:false sort:updated-desc") { nodes { ...S } }
 }""" % (QA_REPO, ",".join(QA_LABELS)) + """
 """
+
+UNTESTED_QUERY = """
+query {
+  search(type: ISSUE, first: 100, query: "project:%s/%d is:open is:issue no:assignee") {
+    nodes {
+      ... on Issue {
+        number title url updatedAt
+        repository { nameWithOwner }
+        labels(first: 10) { nodes { name } }
+        projectItems(first: 5) { nodes { project { number } fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } }
+        timelineItems(itemTypes: [LABELED_EVENT], last: 20) { nodes { ... on LabeledEvent { createdAt label { name } } } }
+      }
+    }
+  }
+}""" % QA_PROJECT
 
 SEARCH_PAGE = """
 query($q: String!, $after: String) {
@@ -284,8 +301,15 @@ def analyse(data, me, since, now):
             add("release", iss, why + (f", release {', '.join(repos)}" if repos else ""), iss["_since"])
         else:
             data["_testing"].append(iss)
-            who = ", ".join(a["login"] for a in iss["assignees"]["nodes"]) or "nobody"
-            add("testing", iss, f"tested by {who}", iss["_since"])
+
+    for iss in data["untested"]["nodes"]:
+        status = {(n.get("fieldValueByName") or {}).get("name") for n in iss["projectItems"]["nodes"]
+                  if n["project"]["number"] == QA_PROJECT[1]}
+        labels = {l["name"] for l in iss["labels"]["nodes"]}
+        if "Testing" not in status and "testing" not in labels:
+            continue
+        ev = [ts(e["createdAt"]) for e in iss["timelineItems"]["nodes"] if e and e["label"]["name"] == "testing"]
+        add("testing", iss, "nobody assigned to test it", max(ev) if ev else ts(iss["updatedAt"]))
 
     for iss in data["created"]["nodes"]:
         if iss["repository"]["nameWithOwner"] == QA_REPO and not iss["assignees"]["nodes"]:
@@ -509,7 +533,7 @@ e = html.escape
 
 GROUPS = [
     ("release", "To release", "verified by QA, the package waits for your release"),
-    ("testing", "In testing", "QA is testing, they move to release once verified"),
+    ("testing", "In testing", "ready for QA, nobody assigned to test it yet"),
     ("review", "To review", "someone waits for your opinion"),
     ("reply", "To answer", "someone wrote since your last action"),
     ("fix", "To fix", "red CI, conflict, or issue with nobody assigned"),
@@ -1276,9 +1300,11 @@ def daily_data(me, now):
 
 def fetch():
     now = datetime.now(timezone.utc)
-    with ThreadPoolExecutor(3) as ex:
+    with ThreadPoolExecutor(4) as ex:
         f_data, f_notes, f_st = ex.submit(graphql, NOW_QUERY), ex.submit(notifications), ex.submit(cached_stats, now)
+        f_untested = ex.submit(graphql, UNTESTED_QUERY)
         data, notes, st = f_data.result(), f_notes.result(), f_st.result()
+        data["untested"] = f_untested.result()["search"]
     daily = daily_data(data["viewer"]["login"], now)
     return {"at": now, "data": data, "notes": notes, "stats": st, "daily": daily}
 
