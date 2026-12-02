@@ -155,10 +155,10 @@ def graphql(query, **vars):
     return out["data"]
 
 
-def search_all(q):
+def search_all(q, page=SEARCH_PAGE):
     nodes, after = [], None
     while True:
-        s = graphql(SEARCH_PAGE, q=q, after=after)["search"]
+        s = graphql(page, q=q, after=after)["search"]
         nodes += [n for n in s["nodes"] if n]
         if not s["pageInfo"]["hasNextPage"] or len(nodes) >= 1000:
             return nodes
@@ -1062,9 +1062,13 @@ const show=v=>{bs.forEach(b=>b.setAttribute('aria-pressed',b.dataset.v===v));doc
 const hv=document.querySelector('[data-view=history]');
 const month=m=>{history.replaceState(null,'','#history'+(m?':'+m:''));hv.innerHTML='<p class="note" style="margin-top:28px">Loading…</p>';
 fetch('/history'+(m?'?m='+m:'')).then(r=>r.text()).then(t=>{hv.innerHTML=t;hv.querySelectorAll('.hhead button,.hist .bar').forEach(b=>b.onclick=()=>month(b.dataset.m));const sel=hv.querySelector('.hhead select');if(sel)sel.onchange=()=>month(sel.value)})};
-bs.forEach(b=>b.onclick=()=>{show(b.dataset.v);if(b.dataset.v==='history'){if(!hv.querySelector('.hist'))month()}else history.replaceState(null,'','#'+b.dataset.v)});
+const wv=document.querySelector('[data-view=work]');
+const work=(again)=>{if(wv.dataset.loaded&&!again)return;wv.dataset.loaded=1;if(!again)wv.innerHTML='<p class="note" style="margin-top:28px">Loading…</p>';fetch('/work').then(r=>r.text()).then(t=>{wv.innerHTML=t;
+wv.querySelectorAll('.act button').forEach(b=>b.onclick=ev=>{ev.preventDefault();const a=b.parentElement,li=a.closest('li');li.style.opacity=.3;fetch('/hide',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({k:a.dataset.k,w:a.dataset.w,m:b.dataset.m})}).then(()=>li.remove())});
+const u=document.getElementById('unhide-work');if(u)u.onclick=()=>fetch('/unhide-work',{method:'POST',body:'{}'}).then(()=>work(true))})};
+bs.forEach(b=>b.onclick=()=>{show(b.dataset.v);if(b.dataset.v==='history'){if(!hv.querySelector('.hist'))month()}else{history.replaceState(null,'','#'+b.dataset.v);if(b.dataset.v==='work')work()}});
 const h0=location.hash.slice(1),v0=h0.split(':')[0];
-show(['stats','daily','history'].includes(v0)?v0:'jour');if(v0==='history'&&hv)month(h0.split(':')[1]);
+show(['stats','daily','history','work'].includes(v0)?v0:'jour');if(v0==='history'&&hv)month(h0.split(':')[1]);if(v0==='work'&&wv)work();
 const cp=document.getElementById('copy');
 if(cp)cp.onclick=async()=>{const t=document.getElementById('dtext').value;try{await navigator.clipboard.writeText(t);cp.textContent='Copied'}catch(_){const a=document.getElementById('dtext');a.hidden=false;a.select();document.execCommand('copy');a.hidden=true;cp.textContent='Copied'}setTimeout(()=>cp.textContent='Copy text',2000)};
 const post=(u,b)=>fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})}).then(()=>location.reload());
@@ -1246,6 +1250,291 @@ def render_history(r, y, m, at, now):
             f'{block("PRs merged", li_m, "none")}{block("Issues delivered", li_c, "none")}'
             f'{block("Reviews done", li_r, "none")}</div>{more}'
             f'<p class="note" style="margin-top:24px">Computed {at.astimezone():%b %d, %H:%M}. {kept}</p></div>')
+
+
+WORK_CACHE = STATE.with_name("work.json")
+SCOPE_CACHE = STATE.with_name("scope.json")
+WORK_TTL = timedelta(minutes=10)
+SCOPE_TTL = timedelta(days=1)
+WORK_LOCK = threading.Lock()
+WORK_BUSY = threading.Event()
+TEAMS = ("dev_team", "nethesis", "nethsecurity", "nethvoice")
+WORK_SKIP_LABELS = {"nethvoice", "nethvoice-cti"}
+BOTS = re.compile(r"weblate|renovate|dependabot", re.I)
+
+SCOPE_PAGE = """
+query($after: String) {
+  organization(login: "%s") { projectV2(number: %d) { items(first: 100, after: $after) {
+    pageInfo { hasNextPage endCursor }
+    nodes { content {
+      ... on PullRequest { repository { nameWithOwner } }
+      ... on Issue { timelineItems(itemTypes: [CONNECTED_EVENT, CROSS_REFERENCED_EVENT], first: 20) { nodes {
+        ... on ConnectedEvent { subject { ... on PullRequest { repository { nameWithOwner } } } }
+        ... on CrossReferencedEvent { source { ... on PullRequest { repository { nameWithOwner } } } } } } }
+    } } } } }
+}
+""" % QA_PROJECT
+
+WORK_PAGE = """
+query($q: String!, $after: String) {
+  search(type: ISSUE, first: 50, query: $q, after: $after) {
+    issueCount
+    pageInfo { hasNextPage endCursor }
+    nodes {
+      ... on PullRequest {
+        number title url createdAt updatedAt authorAssociation mergeable
+        author { __typename login } repository { name nameWithOwner }
+        assignees(first: 5) { nodes { login } }
+        reviewRequests(first: 5) { nodes { requestedReviewer { ... on User { login } ... on Team { name } } } }
+        reviews(last: 30) { nodes { author { login } submittedAt } }
+        comments(last: 1) { nodes { author { login } createdAt } }
+        closingIssuesReferences(first: 1) { totalCount }
+        commits(last: 1) { nodes { commit { committedDate statusCheckRollup { state } } } }
+      }
+      ... on Issue {
+        number title url createdAt updatedAt author { login } repository { nameWithOwner }
+        labels(first: 10) { nodes { name } }
+        timelineItems(itemTypes: [CONNECTED_EVENT, CROSS_REFERENCED_EVENT], last: 20) { nodes {
+          ... on ConnectedEvent { subject { ... on PullRequest { url number state isDraft author { login } repository { nameWithOwner } } } }
+          ... on CrossReferencedEvent { willCloseTarget source { ... on PullRequest { url number state isDraft author { login } repository { nameWithOwner } } } } } }
+        parent { number title url }
+        projectItems(first: 5) { nodes { project { number }
+          fieldValueByName(name: "Status") { ... on ProjectV2ItemFieldSingleSelectValue { name } } } }
+      }
+    }
+  }
+}
+"""
+
+
+def work_scope(now):
+    """Team logins, and the repos whose PRs are linked to items of the NethServer project."""
+    try:
+        c = json.loads(SCOPE_CACHE.read_text())
+        if now - ts(c["at"]) < SCOPE_TTL:
+            return set(c["team"]), set(c["repos"])
+    except (OSError, ValueError, KeyError):
+        pass
+    team = {u["login"] for t in TEAMS for u in gh(["api", f"orgs/{QA_PROJECT[0]}/teams/{t}/members?per_page=100"])}
+    repos, after = set(), None
+    while True:
+        items = graphql(SCOPE_PAGE, after=after)["organization"]["projectV2"]["items"]
+        for n in items["nodes"]:
+            c = n.get("content") or {}
+            refs = [c] + [ev.get("subject") or ev.get("source") or {} for ev in (c.get("timelineItems") or {}).get("nodes", [])]
+            for r in refs:
+                name = (r.get("repository") or {}).get("nameWithOwner", "")
+                if name.startswith(f"{QA_PROJECT[0]}/"):
+                    repos.add(name.split("/", 1)[1])
+        if not items["pageInfo"]["hasNextPage"]:
+            break
+        after = items["pageInfo"]["endCursor"]
+    SCOPE_CACHE.parent.mkdir(parents=True, exist_ok=True)
+    SCOPE_CACHE.write_text(json.dumps({"at": iso(now), "team": sorted(team), "repos": sorted(repos)}))
+    return team, repos
+
+
+def work_data(now):
+    org = QA_PROJECT[0]
+    with ThreadPoolExecutor(3) as ex:
+        f_scope = ex.submit(work_scope, now)
+        f_prs = ex.submit(search_all, f"org:{org} is:pr is:open draft:false archived:false", WORK_PAGE)
+        f_iss = ex.submit(search_all, f"repo:{QA_REPO} is:issue is:open no:assignee", WORK_PAGE)
+        team, repos = f_scope.result()
+        prs, issues = f_prs.result(), f_iss.result()
+
+    def in_scope(pr):
+        name = pr["repository"]["name"]
+        return name.startswith("ns8-") or name in repos
+
+    ext = [pr for pr in prs if pr.get("author") and pr["author"]["__typename"] != "Bot"
+           and not BOTS.search(pr["author"]["login"]) and pr["author"]["login"] not in team and in_scope(pr)]
+
+    for pr in ext:
+        pr["wait"] = waiting_side(pr, team)
+
+    todo, backlog, untriaged = [], [], []
+    for iss in issues:
+        if {l["name"] for l in iss["labels"]["nodes"]} & WORK_SKIP_LABELS:
+            continue
+        iss["prs"] = linked_prs(iss)
+        if not iss["projectItems"]["nodes"]:
+            untriaged.append(iss)
+            continue
+        status = [(n.get("fieldValueByName") or {}).get("name", "") for n in iss["projectItems"]["nodes"]
+                  if n["project"]["number"] == QA_PROJECT[1]]
+        status = status[0].lower() if status else None
+        if status == "todo":
+            todo.append(iss)
+        elif status == "backlog":
+            backlog.append(iss)
+    return {"team": sorted(team), "repos": sorted(repos), "ext": ext, "todo": todo, "backlog": backlog,
+            "untriaged": untriaged}
+
+
+def linked_prs(iss):
+    """Open PRs that are linked to the issue or say they close it: someone works on it without being assigned."""
+    out = {}
+    for ev in iss.pop("timelineItems")["nodes"]:
+        pr = ev.get("subject") or (ev.get("source") if ev.get("willCloseTarget") else None)
+        if pr and pr.get("state") == "OPEN":
+            out[pr["url"]] = pr
+    return list(out.values())
+
+
+def waiting_side(pr, team):
+    """Who must move next, from the last comment, review or push, and since when."""
+    author = pr["author"]["login"]
+    events = [(pr["createdAt"], author)]
+    events += [(c["createdAt"], c["author"]["login"]) for c in pr["comments"]["nodes"] if c.get("author")]
+    events += [(r["submittedAt"], r["author"]["login"]) for r in pr["reviews"]["nodes"]
+               if r.get("author") and r.get("submittedAt")]
+    events += [(c["commit"]["committedDate"], author) for c in pr["commits"]["nodes"]]
+    when, who = max(events)
+    if who in team and who != author:
+        return {"us": False, "since": when, "who": who}
+    return {"us": True, "since": when, "who": who}
+
+
+def ext_status(pr, team, now):
+    parts = []
+    who = [n["login"] for n in pr["assignees"]["nodes"]]
+    if who:
+        parts.append(f"assigned to {', '.join(who)}")
+    if reviewers(pr):
+        parts.append(f"review asked from {', '.join(reviewers(pr))}")
+    done = sorted({r["author"]["login"] for r in pr["reviews"]["nodes"] if r.get("author") and r["author"]["login"] in team})
+    if done:
+        parts.append(f"reviewed by {', '.join(done)}")
+    w = pr["wait"]
+    since = ago(ts(w["since"]), now)
+    side = (f'<span class="flag bad">waiting on us {since}</span>' if w["us"]
+            else f'<span class="flag">waiting on author {since}, last {e(w["who"])}</span>')
+    if not parts:
+        return f'{side}<span class="who bad">nobody on it, opened {ago(ts(pr["createdAt"]), now)} ago</span>'
+    return f'{side}<span class="who">{e(", ".join(parts))}</span><span class="age">opened {ago(ts(pr["createdAt"]), now)} ago</span>'
+
+
+def pr_badges(pr):
+    out = flags(pr)
+    if pr["authorAssociation"] in ("FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER"):
+        out = '<span class="flag nopr">first PR</span>' + out
+    if not pr["closingIssuesReferences"]["totalCount"]:
+        out += '<span class="flag">no issue</span>'
+    return out
+
+
+def work_act(item):
+    return (f'<div class="act" data-k="{e("work|" + item["url"])}" data-w="{e(item["updatedAt"])}">'
+            f'<button type="button" data-m="snooze">Tomorrow</button><button type="button" data-m="hide">Hide</button></div>')
+
+
+def issue_row(iss, now):
+    labels = "".join(f'<span class="flag">{e(l["name"])}</span>' for l in iss["labels"]["nodes"])
+    prs = "".join(f'<a class="flag nopr" href="{e(p["url"])}">PR {e(short_repo(p["repository"]["nameWithOwner"]))}#{p["number"]}'
+                  f' by {e((p.get("author") or {}).get("login", "ghost"))}{" (draft)" if p.get("isDraft") else ""}</a>'
+                  for p in iss.get("prs", []))
+    return (f'<li><a class="t" href="{e(iss["url"])}">{e(iss["title"])}</a><div class="m">{ref(iss)}'
+            f'<span class="who">by {e((iss.get("author") or {}).get("login", "ghost"))}</span>{prs}{labels}'
+            f'<span class="age">opened {ago(ts(iss["createdAt"]), now)} ago</span></div>{work_act(iss)}</li>')
+
+
+def work_visible(w, now):
+    """Drop hidden or snoozed items, unless they changed after being hidden. Returns the hidden count."""
+    h, count = load_hidden(), 0
+    for k in ("ext", "todo", "backlog", "untriaged"):
+        keep = []
+        for it in w[k]:
+            rule = h.get(f"work|{it['url']}")
+            if rule and (rule["until"] is None or ts(rule["until"]) > now) and ts(it["updatedAt"]) <= ts(rule["seen"]):
+                count += 1
+            else:
+                keep.append(it)
+        w[k] = keep
+    return count
+
+
+def render_work(w, now):
+    w = dict(w)
+    hidden = work_visible(w, now)
+    team = set(w["team"])
+
+    def untouched(pr):
+        return not (pr["assignees"]["nodes"] or reviewers(pr) or any(
+            r.get("author") and r["author"]["login"] in team for r in pr["reviews"]["nodes"]))
+
+    # Waiting on us first, nobody on it before the others, then the longest wait.
+    ext = sorted(w["ext"], key=lambda p: (not p["wait"]["us"], not untouched(p), ts(p["wait"]["since"])))
+    rows = "".join(f'<li><a class="t" href="{e(p["url"])}">{e(p["title"])}</a><div class="m">{ref(p)}'
+                   f'<span class="who">by {e(p["author"]["login"])}</span>{pr_badges(p)}{ext_status(p, team, now)}</div>'
+                   f'{work_act(p)}</li>'
+                   for p in ext) or '<li class="hint">No open PR from outside the team.</li>'
+    us = sum(p["wait"]["us"] for p in ext)
+    cards = [f'<section class="card g-new"><header><h3>External PRs</h3><span class="n">{len(ext)}</span></header>'
+             f'<p class="hint">{us} waiting on us, {sum(map(untouched, ext))} with nobody on it</p><ul>{rows}</ul></section>']
+
+    # Sub-issues are listed under their parent, and a parent that is free too becomes the group title.
+    free = {i["url"] for i in w["todo"]}
+    kids = defaultdict(list)
+    for i in w["todo"]:
+        if i.get("parent"):
+            kids[i["parent"]["url"]].append(i)
+    alone = [i for i in w["todo"] if not i.get("parent") and i["url"] not in kids]
+    groups = []
+    for url, ks in sorted(kids.items(), key=lambda kv: -len(kv[1])):
+        par = ks[0]["parent"]
+        tag = " · free too" if url in free else ""
+        groups.append(f'<details class="wg" open><summary><b><a href="{e(url)}">{e(par["title"])}</a></b>'
+                      f'<span>{len(ks)} sub-issue{"s" if len(ks) > 1 else ""}{tag}</span></summary>'
+                      f'<ul>{"".join(issue_row(k, now) for k in sorted(ks, key=lambda k: k["number"]))}</ul></details>')
+    alone.sort(key=lambda i: ts(i["createdAt"]), reverse=True)
+    backlog = sorted(w["backlog"], key=lambda i: ts(i["createdAt"]), reverse=True)
+    cards.append(f'<section class="card g-fix"><header><h3>Free issues</h3><span class="n">{len(w["todo"])}</span></header>'
+                 f'<p class="hint">{QA_REPO} in ToDo, nobody assigned, NethVoice left out</p>'
+                 f'<ul>{"".join(issue_row(i, now) for i in alone)}</ul>{"".join(groups)}</section>')
+    rows = "".join(issue_row(i, now) for i in backlog) or '<li class="hint">Backlog is empty.</li>'
+    cards.append(f'<section class="card g-wait"><header><h3>Backlog</h3><span class="n">{len(backlog)}</span></header>'
+                 f'<p class="hint">{QA_REPO} in Backlog, nobody assigned, NethVoice left out</p><ul>{rows}</ul></section>')
+    untriaged = sorted(w["untriaged"], key=lambda i: ts(i["createdAt"]), reverse=True)
+    rows = "".join(issue_row(i, now) for i in untriaged) or '<li class="hint">Every issue is in a project.</li>'
+    cards.insert(2, f'<section class="card g-solo"><header><h3>Untriaged issues</h3><span class="n">{len(untriaged)}</span></header>'
+                    f'<p class="hint">{QA_REPO}, in no project, nobody assigned, NethVoice left out</p><ul>{rows}</ul></section>')
+    more = (f'<p class="hidden-note">{hidden} item{"s" if hidden > 1 else ""} hidden or snoozed. '
+            f'{"They come" if hidden > 1 else "It comes"} back as soon as something changes on them. '
+            f'<button type="button" id="unhide-work">Show all</button></p>' if hidden else "")
+
+    return (f'<div class="cards">{"".join(cards)}</div>{more}'
+            f'<p class="note" style="margin-top:24px">PR scope: ns8-* repos plus the {len(w["repos"])} repos linked to the '
+            f'{QA_PROJECT[0]} project. Team: members of {", ".join(TEAMS)}.</p>')
+
+
+def refresh_work():
+    try:
+        now = datetime.now(timezone.utc)
+        data = work_data(now)
+        WORK_CACHE.parent.mkdir(parents=True, exist_ok=True)
+        WORK_CACHE.write_text(json.dumps({"at": iso(now), "data": data}))
+    finally:
+        WORK_BUSY.clear()
+
+
+def cached_work(now):
+    """Serve the last data right away and refresh it in the background once it is too old."""
+    try:
+        c = json.loads(WORK_CACHE.read_text())
+        at, data = ts(c["at"]), c["data"]
+    except (OSError, ValueError, KeyError):
+        at = data = None
+    with WORK_LOCK:
+        if data is None:
+            data = work_data(now)
+            at = now
+            WORK_CACHE.parent.mkdir(parents=True, exist_ok=True)
+            WORK_CACHE.write_text(json.dumps({"at": iso(now), "data": data}))
+        elif now - at >= WORK_TTL and not WORK_BUSY.is_set():
+            WORK_BUSY.set()
+            threading.Thread(target=refresh_work, daemon=True).start()
+    return render_work(data, now), at
 
 
 DAILY_QUERY = """
@@ -1445,7 +1734,7 @@ def render(f, since, live=False, every=REFRESH):
 <link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;500;600;700;800&display=swap" rel="stylesheet">
 <style>{CSS}</style></head><body data-live="{1 if live else 0}" data-every="{every}" data-at="{iso(f["at"])}"><div class="wrap">
 <div class="top"><div><h1>{DAYS[local.weekday()]}, {MONTHS[local.month - 1]} {local.day}</h1><p class="lede">{lede}</p></div>
-<div class="tr-r">{refresh_select(every) if live else ""}<nav><button data-v="jour" aria-pressed="true">Today</button><button data-v="daily" aria-pressed="false">Daily</button><button data-v="stats" aria-pressed="false">Stats</button>{'<button data-v="history" aria-pressed="false">History</button>' if live else ""}</nav></div></div>
+<div class="tr-r">{refresh_select(every) if live else ""}<nav><button data-v="jour" aria-pressed="true">Today</button><button data-v="daily" aria-pressed="false">Daily</button>{'<button data-v="work" aria-pressed="false">Work</button>' if live else ""}<button data-v="stats" aria-pressed="false">Stats</button>{'<button data-v="history" aria-pressed="false">History</button>' if live else ""}</nav></div></div>
 <main data-view="jour">
 {render_strip(groups)}
 <div class="board"><div class="main-col">
@@ -1458,7 +1747,7 @@ def render(f, since, live=False, every=REFRESH):
 </main>
 <main data-view="daily" hidden>{render_daily(dt)}</main>
 <main data-view="stats" hidden>{st["html"]}<p class="note" style="margin-top:24px">Computed {ago(ts(st["at"]), now)} ago, at most once per hour.</p></main>
-{'<main data-view="history" hidden></main>' if live else ""}
+{'<main data-view="history" hidden></main><main data-view="work" hidden></main>' if live else ""}
 <footer>{foot} Account {e(me)}, through <code>gh</code>.</footer>
 </div><script>{JS}</script></body></html>"""
 
@@ -1581,6 +1870,9 @@ def serve(port):
             if self.path.startswith("/history"):
                 self.history()
                 return
+            if self.path == "/work":
+                self.work()
+                return
             if self.path not in ("/", "/index.html"):
                 self.send_error(404)
                 return
@@ -1617,6 +1909,21 @@ def serve(port):
             self.end_headers()
             self.wfile.write(body.encode())
 
+        def work(self):
+            now = datetime.now(timezone.utc)
+            try:
+                body, at = cached_work(now)
+                body += (f'<p class="note">Computed {ago(at, now)} ago, at most every '
+                         f'{WORK_TTL.seconds // 60} min.</p>')
+                code = 200
+            except Exception as ex:  # show the error in the tab instead of a blank page
+                body, code = f'<p class="note" style="margin-top:28px">Work failed: {e(str(ex))}</p>', 500
+            self.send_response(code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body.encode())
+
         def do_POST(self):
             try:
                 n = int(self.headers.get("Content-Length") or 0)
@@ -1638,6 +1945,9 @@ def serve(port):
                     with lock:
                         if cache["f"]:
                             cache["f"]["notes"] = [x for x in cache["f"]["notes"] if x.get("id") not in done]
+                elif self.path == "/unhide-work":
+                    with HIDE_LOCK:
+                        save_hidden({k: v for k, v in load_hidden().items() if not k.startswith("work|")})
                 elif self.path == "/unhide-all":
                     with HIDE_LOCK:
                         save_hidden({})
