@@ -133,7 +133,12 @@ query($q: String!, $after: String) {
 
 
 def gh(args, inp=None):
-    r = subprocess.run(["gh", *args], capture_output=True, text=True, input=inp)
+    for wait in (2, 5, 0):
+        r = subprocess.run(["gh", *args], capture_output=True, text=True, input=inp)
+        # GitHub answers heavy searches with a passing 502 now and then, a second try usually works.
+        if r.returncode == 0 or not re.search(r"HTTP 50[234]", r.stderr) or not wait:
+            break
+        time.sleep(wait)
     if r.returncode != 0:
         raise RuntimeError(r.stderr.strip() or "gh failed")
     return json.loads(r.stdout)
